@@ -27,11 +27,20 @@
 // unless it is staged, which this then refuses. The package.json and
 // package.json.wstemplate it reads declarations from are read the same way.
 //
+// A tree that is no git checkout, such as a copy of the source with no `.git`,
+// has no index, and the files it was given are the only record of what was
+// committed, so there it reads each lockfile, package.json and template on
+// disk, every one outside `node_modules`. Whatever runs before it there must
+// leave the lockfiles as given: install with `npm ci`, which never rewrites
+// one, not `npm install`, which would replace a link outside the repository
+// with a registry entry and so pass a lockfile a checkout refuses.
+//
 //   node scripts/check-lockfile-links.mjs
 //
 // Exits 0 when every lockfile is clean, 1 with one line per offending entry,
 // and 2 when it cannot read a lockfile at all.
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -195,13 +204,29 @@ function git(repoRoot, args) {
   return execFileSync("git", ["-C", repoRoot, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
 }
 
+/**
+ * The root of the git checkout holding `dir`, or null when `dir` is in none.
+ * Only git's own answer that there is no repository is "none"; git missing,
+ * or failing any other way, is an error that says so.
+ */
+export function checkoutRoot(dir) {
+  try {
+    return execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch (error) {
+    const said = String(error.stderr ?? "");
+    if (/not a git repository/i.test(said)) return null;
+    throw new Error(`cannot ask git whether ${dir} is a checkout: ${said.trim() || error.message}`);
+  }
+}
+
 /** The root of the git repository holding `dir`; an error when there is none. */
 export function repositoryRoot(dir) {
-  try {
-    return execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
-  } catch {
-    throw new Error(`${dir} is not inside a git checkout, so there are no committed lockfiles to read`);
-  }
+  const root = checkoutRoot(dir);
+  if (root === null) throw new Error(`${dir} is not inside a git checkout, so there are no committed lockfiles to read`);
+  return root;
 }
 
 /** A file as git's index holds it, or null when the index does not hold it. */
@@ -210,30 +235,76 @@ function staged(repoRoot, file) {
   return listed.length === 0 ? null : git(repoRoot, ["show", `:${file}`]);
 }
 
-/** Every lockfile git's index holds for the repository, with what each leads outside it. */
-export function repositoryProblems(repoRoot) {
-  const files = git(repoRoot, ["ls-files", "-z", "--cached", "--", ...LOCKFILE_NAMES.map((n) => `:(glob)**/${n}`)])
-    .split("\0")
-    .filter(Boolean);
+/**
+ * The problems of every lockfile a record holds: `files` lists the lockfiles,
+ * `read(file)` gives a file's contents, or null when the record holds none.
+ */
+function recordProblems(root, files, read) {
   const problems = [];
   for (const file of files) {
     const manifestFile = path.posix.join(path.posix.dirname(file), "package.json");
     const templateFile = `${manifestFile}.wstemplate`;
     const declarations = manifestDeclarations({
-      manifest: staged(repoRoot, manifestFile),
+      manifest: read(manifestFile),
       manifestFile,
-      template: staged(repoRoot, templateFile),
+      template: read(templateFile),
       templateFile,
     });
-    problems.push(...lockfileProblems(git(repoRoot, ["show", `:${file}`]), file, repoRoot, declarations));
+    problems.push(...lockfileProblems(read(file), file, root, declarations));
   }
   return { files, problems };
+}
+
+/** Every lockfile git's index holds for the repository, with what each leads outside it. */
+export function repositoryProblems(repoRoot) {
+  const files = git(repoRoot, ["ls-files", "-z", "--cached", "--", ...LOCKFILE_NAMES.map((n) => `:(glob)**/${n}`)])
+    .split("\0")
+    .filter(Boolean);
+  return recordProblems(repoRoot, files, (file) => staged(repoRoot, file));
+}
+
+/**
+ * Every lockfile a tree that is no git checkout holds, with what each leads
+ * outside it: such a tree, a copy of the source with no `.git`, has no index,
+ * and its files are the only record of what was committed. What npm installed is not part of that record, so nothing under a
+ * `node_modules` folder is read.
+ */
+export function treeProblems(root) {
+  if (checkoutRoot(root) !== null) {
+    throw new Error(`${root} is inside a git checkout: its committed lockfiles are git's index, not the files on disk`);
+  }
+  const files = [];
+  const walk = (relative) => {
+    for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
+      const file = relative === "" ? entry.name : path.posix.join(relative, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== "node_modules") walk(file);
+      } else if (entry.isFile() && LOCKFILE_NAMES.includes(entry.name)) {
+        files.push(file);
+      }
+    }
+  };
+  walk("");
+  files.sort();
+  return recordProblems(root, files, (file) => {
+    const absolute = path.join(root, file);
+    return fs.existsSync(absolute) ? fs.readFileSync(absolute, "utf8") : null;
+  });
+}
+
+/**
+ * The lockfiles the repository rooted at `packageRoot` records, checked: git's
+ * index in a checkout, the files themselves in a tree that is no checkout.
+ */
+export function recordedProblems(packageRoot) {
+  const checkout = checkoutRoot(packageRoot);
+  return checkout === null ? treeProblems(packageRoot) : repositoryProblems(checkout);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let result;
   try {
-    result = repositoryProblems(repositoryRoot(path.dirname(fileURLToPath(import.meta.url))));
+    result = recordedProblems(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
   } catch (error) {
     console.error(error.message);
     process.exit(2);

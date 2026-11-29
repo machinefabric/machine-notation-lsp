@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { lockfileProblems, repositoryProblems, repositoryRoot } from "../scripts/check-lockfile-links.mjs";
+import { checkoutRoot, lockfileProblems, recordedProblems, repositoryProblems, repositoryRoot, treeProblems } from "../scripts/check-lockfile-links.mjs";
 
 const REPO = path.resolve(path.sep, "work", "repo");
 const REGISTRY = "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz";
@@ -119,15 +119,53 @@ test("TEST13132 the lockfiles git holds for a repository are checked, as staged"
   assert.deepEqual(repositoryProblems(repositoryRoot(scratch)), { files: ["server/package-lock.json"], problems: [] });
 });
 
-// TEST23302: every lockfile git's index holds for THIS repository passes the
-// check. That is a fact about a checkout's commits, so it needs one: a tree
-// that is no git checkout, such as a copy of the tree with no `.git`, fails,
-// naming the folder and what it lacks. How the check reads a staged lockfile
-// is TEST13132's, on a repository of its own, and needs no checkout here.
+// TEST23302: every lockfile THIS repository records passes the check: as git's
+// index holds it in a checkout, and as the tree holds it in a tree that is no
+// checkout, such as a copy of the source with no `.git`, whose files are the
+// record of what was committed. How the check reads a staged
+// lockfile is TEST13132's and how it reads a tree is TEST23435's, each on a
+// scratch folder of its own.
 test("TEST23302 every lockfile this repository commits passes the check", () => {
-  const own = repositoryProblems(repositoryRoot(path.dirname(fileURLToPath(import.meta.url))));
+  const own = recordedProblems(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
   assert.ok(own.files.length > 0, "this repository commits a lockfile, so the check must have found one");
   assert.deepEqual(own.problems, []);
+});
+
+// TEST23435: in a tree that is no git checkout, the check reads the lockfiles
+// the tree holds, in every folder but node_modules, against the package.json
+// beside each: a planted link outside the tree is refused, naming the lockfile
+// and the package; a declared file: dependency and a lockfile npm installed
+// under node_modules are not refused; and recordedProblems takes this reading
+// only where git says there is no repository — a checkout is read from its
+// index, and treeProblems refuses one.
+test("TEST23435 a tree that is no checkout is checked as the tree holds it", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lockfile-links-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const write = (file, text) => {
+    fs.mkdirSync(path.join(root, path.dirname(file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  write("package.json", manifest({ sigdash: "file:../sigdash", "left-pad": "^1.3.0" }));
+  write("package-lock.json", lockfile({ ...SIGDASH_LINKED, "node_modules/left-pad": { version: "1.3.0", resolved: REGISTRY } }));
+  write("server/package.json", manifest({ capdag: "^1.0.0" }));
+  write("server/package-lock.json", lockfile({ "node_modules/capdag": { resolved: "../../capdag-js", link: true } }));
+  write("node_modules/linked/package-lock.json", lockfile({ "node_modules/x": { resolved: "../../../x", link: true } }));
+
+  assert.equal(checkoutRoot(root), null, "a scratch folder in the system's temporary folder is in no checkout");
+  const expected = {
+    files: ["package-lock.json", "server/package-lock.json"],
+    problems: ['server/package-lock.json: package "capdag" (node_modules/capdag) is linked to ../../capdag-js, outside the repository'],
+  };
+  assert.deepEqual(treeProblems(root), expected);
+  assert.deepEqual(recordedProblems(root), expected);
+
+  write("server/package-lock.json", lockfile({ "node_modules/capdag": { version: "1.0.0", resolved: REGISTRY } }));
+  assert.deepEqual(recordedProblems(root).problems, []);
+
+  // The same tree made a checkout is read from its index, which holds nothing.
+  execFileSync("git", ["-C", root, "init", "--quiet"]);
+  assert.deepEqual(recordedProblems(root), { files: [], problems: [] });
+  assert.throws(() => treeProblems(root), /is inside a git checkout: its committed lockfiles are git's index/);
 });
 
 // A git repository in a scratch folder holding `files` as staged, which is all
