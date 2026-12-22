@@ -8,6 +8,6 @@
         "vscode-uri": "^3.1.0"
     },
     "devDependencies": {
-        "capdag": "^1.566.16"
+        "capdag": "^1.568.9"
     }
 }
