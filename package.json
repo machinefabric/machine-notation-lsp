@@ -110,7 +110,7 @@
   "license": "MIT",
   "main": "./dist/extension.js",
   "name": "capdag-machine-notation-lsp",
-  "version": "1.304.1207",
+  "version": "1.305.1213",
   "publisher": "bahramjoharshamshiri",
   "repository": {
     "type": "git",
